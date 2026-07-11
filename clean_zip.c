@@ -5,7 +5,12 @@
 
 int is_comment_line(const char *line) {
     while (*line == ' ' || *line == '\t') line++;
-    return *line == '#';
+    return *line == '#' || (line[0] == '/' && line[1] == '/');
+}
+
+int is_empty_line(const char *line) {
+    while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+    return *line == '\0';
 }
 
 char* remove_comments_from_buffer(const char *input, zip_uint64_t len, zip_uint64_t *out_len) {
@@ -18,7 +23,7 @@ char* remove_comments_from_buffer(const char *input, zip_uint64_t len, zip_uint6
 
     char *line = strtok(copy, "\n");
     while (line) {
-        if (!is_comment_line(line)) {
+        if (!is_comment_line(line) && !is_empty_line(line)) {
             strcat(output, line);
             strcat(output, "\n");
         }
