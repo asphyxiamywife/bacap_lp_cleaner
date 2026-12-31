@@ -5,6 +5,10 @@
 #include <string.h>
 #include <zip.h>
 
+#define JSON_LOAD_FLAGS (JSON_DECODE_ANY | JSON_ALLOW_NUL)
+
+#define LAST_LEGACY_FORMAT 64
+
 static char *strip_json_extensions(const char *input, size_t len, size_t *out_len) {
     char *output = malloc(len + 1);
     if (!output) return NULL;
@@ -264,7 +268,7 @@ static char *deserialize_json(const char *input, size_t len, size_t *out_len,
     if (!quoted) return NULL;
 
     json_error_t error;
-    json_t *root = json_loadb(quoted, quoted_len, JSON_DECODE_ANY, &error);
+    json_t *root = json_loadb(quoted, quoted_len, JSON_LOAD_FLAGS, &error);
 
     if (!root) {
         if (strstr(error.text, "real number overflow")) {
@@ -409,6 +413,15 @@ static int pack_bound(const json_t *pack, const char *key, json_int_t *number) {
     return format_number(json_object_get(pack, "pack_format"), number);
 }
 
+static int overlay_minimum(const json_t *entry, json_int_t *minimum) {
+    if (format_number(json_object_get(entry, "min_format"), minimum)) return 1;
+    json_t *formats = json_object_get(entry, "formats");
+    return format_number(json_is_object(formats)
+                             ? json_object_get(formats, "min_inclusive")
+                             : formats,
+                         minimum);
+}
+
 static void normalize_overlay_entries(json_t *root) {
     json_t *overlays = json_object_get(root, "overlays");
     json_t *entries = json_is_object(overlays)
@@ -418,6 +431,14 @@ static void normalize_overlay_entries(json_t *root) {
 
     size_t index;
     json_t *entry;
+    int supports_legacy = 0;
+    json_array_foreach(entries, index, entry) {
+        json_int_t minimum = 0;
+        if (overlay_minimum(entry, &minimum) && minimum <= LAST_LEGACY_FORMAT) {
+            supports_legacy = 1;
+        }
+    }
+
     json_array_foreach(entries, index, entry) {
         if (!json_is_object(entry)) continue;
 
@@ -443,6 +464,11 @@ static void normalize_overlay_entries(json_t *root) {
         if (!has_min || !has_max) continue;
         json_object_set_new(entry, "min_format", json_integer(minimum));
         json_object_set_new(entry, "max_format", json_integer(maximum));
+
+        if (!supports_legacy) {
+            json_object_del(entry, "formats");
+            continue;
+        }
 
         if (!json_is_object(formats)) {
             formats = json_object();
@@ -502,19 +528,53 @@ static void normalize_pack_metadata(json_t *merged, const json_t *base,
                               : NULL;
     if (description) json_object_set(merged_pack, "description", description);
 
-    if ((has_base_format || has_overlay_format) && pack_format >= 65) {
-        json_object_del(merged_pack, "supported_formats");
+    json_int_t minimum = 0;
+    json_int_t maximum = 0;
+    if (format_number(json_object_get(merged_pack, "min_format"), &minimum) &&
+        format_number(json_object_get(merged_pack, "max_format"), &maximum)) {
+        if (minimum > LAST_LEGACY_FORMAT) {
+            json_object_del(merged_pack, "supported_formats");
+        } else {
+            json_object_set_new(merged_pack, "supported_formats",
+                                json_pack("[I, I]", minimum, maximum));
+        }
     }
     normalize_overlay_entries(merged);
+}
+
+static int is_item_definition(const char *name) {
+    const char *items = strstr(name, "/items/");
+    const char *assets = strncmp(name, "assets/", 7) == 0 ? name : strstr(name, "/assets/");
+    return items && assets && !strstr(name, "/models/") && !strstr(name, "/textures/");
+}
+
+static json_t *merge_item_definitions(const json_t *base, const json_t *overlay) {
+    json_t *merged = json_deep_copy(overlay);
+    json_t *base_model = json_object_get(base, "model");
+    json_t *parent = merged;
+    const char *key = "model";
+    json_t *node = json_object_get(merged, key);
+    while (json_is_object(json_object_get(node, "fallback"))) {
+        parent = node;
+        key = "fallback";
+        node = json_object_get(node, key);
+    }
+
+    if (!base_model || parent == merged ||
+        json_object_set_new(parent, key, json_deep_copy(base_model)) != 0) {
+        json_decref(merged);
+        return NULL;
+    }
+    return merged;
 }
 
 static char *merge_json_documents(const PackEntry *base, const char *overlay,
                                   size_t overlay_size, size_t *out_size,
                                   const char *name) {
     json_error_t error;
-    json_t *base_root = json_loadb(base->contents, base->size, JSON_DECODE_ANY, &error);
+    json_t *base_root = json_loadb(base->contents, base->size, JSON_LOAD_FLAGS, &error);
     if (!base_root) return NULL;
-    json_t *overlay_root = json_loadb(overlay, overlay_size, JSON_DECODE_ANY, &error);
+    json_t *overlay_root = json_loadb(overlay, overlay_size, JSON_LOAD_FLAGS, &error);
     if (!overlay_root) {
         json_decref(base_root);
         return NULL;
@@ -523,7 +583,9 @@ static char *merge_json_documents(const PackEntry *base, const char *overlay,
     json_t *metadata_base = strcmp(name, "pack.mcmeta") == 0
                                 ? json_deep_copy(base_root)
                                 : NULL;
-    json_t *merged = merge_json_values(base_root, overlay_root);
+    json_t *merged = is_item_definition(name)
+                         ? merge_item_definitions(base_root, overlay_root)
+                         : merge_json_values(base_root, overlay_root);
     if (merged && metadata_base) {
         normalize_pack_metadata(merged, metadata_base, overlay_root);
     }
@@ -611,8 +673,8 @@ static int load_archive(PackEntries *entries, const char *archive, int merging) 
                                                 &merged_size, st.name);
             if (!merged) {
                 fprintf(stderr,
-                        "Replacing JSON conflict that contains unsupported numeric "
-                        "values with later pack: %s\n",
+                        "Replacing JSON conflict that cannot be merged with later "
+                        "pack: %s\n",
                         st.name);
                 free(existing->contents);
                 existing->contents = contents;

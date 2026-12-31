@@ -29,10 +29,11 @@ every input pack is cleaned before it is merged. Packs are applied from left to 
 - JSON objects are merged recursively.
 - JSON arrays are appended, with exact duplicate values stored once.
 - conflicting JSON scalar values come from the later pack.
+- item definitions (`assets/*/items/*.json`) are chained instead: the later pack is checked first, and the earlier pack's model replaces its final fallback. if the later pack's definition has no fallback, it replaces the earlier one and a warning is printed.
 - non-JSON files cannot be structurally merged, so a differing file from the
   later pack replaces the earlier one and a warning is printed.
 
-`pack.mcmeta` uses minecraft-specific rules instead of the generic JSON merge: the later description wins, format ranges are combined, deprecated `supported_formats` is removed for format 65+, and overlay entries are emitted with both `formats` and `min_format`/`max_format` for cross-version loading.
+`pack.mcmeta` uses minecraft-specific rules instead of the generic JSON merge: the later description wins, format ranges are combined, and `min_format`/`max_format` are written. minecraft requires the older `supported_formats` (pack) and `formats` (overlay entries) fields when a pack supports format 64 or lower, and rejects them when it doesn't, so they are written or removed to match.
 
 minecraft font files sometimes intentionally use finite JSON number literals outside the range of a C `double` (for example `1e400`). these literals are preserved exactly. if two JSON files containing such values conflict, the later file replaces the earlier file with a warning because Jansson cannot represent the values for a structural merge.
 
